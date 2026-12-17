@@ -1,0 +1,100 @@
+name: iPhone unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, iphone]
+    paths:
+      - '.github/workflows/iphone.yml'
+      - 'ios/**'
+      - 'lib/**'
+      - 'assets/translations/**'
+      - 'test/ios/**'
+      - 'dependencies.properties'
+      - 'pubspec.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iphone:
+    if: github.event.repository.fork
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CHANNEL: prod
+      COCOAPODS_DISABLE_STATS: "true"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        env:
+          CHANNEL: stable
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+      - name: Verify the pinned iOS core
+        run: |
+          set -euo pipefail
+          grep -Fx 'core.version=6.1.0' dependencies.properties
+          curl -fLsS --retry 4 --retry-all-errors -o "$RUNNER_TEMP/core.tgz" https://github.com/hiddify/hiddify-core/releases/download/v6.1.0/hiddify-lib-ios.tar.gz
+          echo "5d06b8dfa50f998bb2623aba8688c151ef12e393ab9340a3a268b65f1c127e8e  $RUNNER_TEMP/core.tgz" | shasum -a 256 -c -
+          mkdir -p ios/Frameworks
+          tar -xzf "$RUNNER_TEMP/core.tgz" -C ios/Frameworks
+          test -d ios/Frameworks/HiddifyCore.xcframework
+      - name: Prepare the iOS project
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          flutter --version
+          flutter precache --ios
+          make common-prepare
+          cd ios
+          pod install --repo-update
+      - name: Verify iPhone changes
+        run: |
+          set -euo pipefail
+          if [ -d test/ios ]; then flutter test test/ios; fi
+      - name: Compile iOS with VPN extension
+        run: make ios-validate
+      - name: Check app, tunnel and widget, then export unsigned IPA
+        run: |
+          set -euo pipefail
+          app=build/ios/iphoneos/Hiddify.app
+          python3 - "$app" <<'PY'
+          import pathlib, plistlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          def inspect(app):
+              data = plistlib.loads((app / 'Info.plist').read_bytes())
+              binary = app / data['CFBundleExecutable']
+              subprocess.run(['lipo', '-verify_arch', 'arm64', str(binary)], check=True)
+              print(app.name, data.get('CFBundleShortVersionString'), data['CFBundleIdentifier'])
+              return data
+          main = inspect(root)
+          assert main['CFBundleDisplayName'] == 'Hiddify'
+          assert 1 in main['UIDeviceFamily']
+          extensions = [inspect(p) for p in (root / 'PlugIns').glob('*.appex')]
+          assert any(x['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.networkextension.packet-tunnel' for x in extensions)
+          assert all(x['CFBundleIdentifier'].startswith(main['CFBundleIdentifier'] + '.') for x in extensions)
+          assert not list(root.rglob('*.mobileprovision'))
+          PY
+          mkdir -p Payload out
+          ditto "$app" Payload/Hiddify.app
+          /usr/bin/zip -q -y -r out/Hiddify-iOS-unsigned.ipa Payload
+          cd out
+          shasum -a 256 Hiddify-iOS-unsigned.ipa > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Hiddify-iPhone
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
